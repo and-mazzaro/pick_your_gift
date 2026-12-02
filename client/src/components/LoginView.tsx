@@ -4,15 +4,16 @@ import { api } from '../api';
 import type { UserRole } from '../types';
 
 interface LoginViewProps {
+  initialError?: string;
   onSuccess: (role: UserRole) => void;
 }
 
-export function LoginView({ onSuccess }: LoginViewProps) {
+export function LoginView({ initialError = '', onSuccess }: LoginViewProps) {
   const [role, setRole] = useState<UserRole>('partner');
   const [password, setPassword] = useState('');
   const [showPwd, setShowPwd] = useState(false);
   const [loading, setLoading] = useState(false);
-  const [error, setError] = useState('');
+  const [error, setError] = useState(initialError);
 
   async function handleSubmit(e: FormEvent) {
     e.preventDefault();

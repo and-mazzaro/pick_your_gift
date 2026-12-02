@@ -8,6 +8,7 @@ import { AdminView } from './components/AdminView';
 export function App() {
   const [checking, setChecking] = useState(true);
   const [role, setRole] = useState<UserRole | null>(null);
+  const [startupError, setStartupError] = useState('');
 
   useEffect(() => {
     api
@@ -15,7 +16,10 @@ export function App() {
       .then((res) => {
         setRole(res.authenticated ? res.role : null);
       })
-      .catch(() => setRole(null))
+      .catch((err) => {
+        setRole(null);
+        setStartupError(err instanceof Error ? err.message : '');
+      })
       .finally(() => setChecking(false));
   }, []);
 
@@ -37,7 +41,7 @@ export function App() {
   }
 
   if (!role) {
-    return <LoginView onSuccess={(nextRole) => setRole(nextRole)} />;
+    return <LoginView initialError={startupError} onSuccess={(nextRole) => setRole(nextRole)} />;
   }
 
   if (role === 'partner') {

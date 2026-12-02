@@ -36,12 +36,23 @@ In produzione il server Express serve sia le API che l'app compilata su `http://
 
 ### Credenziali di default
 
-Al primo avvio (se non configurate nel file `.env`), vengono inizializzate le password predefinite:
+Al primo avvio (se non configurate nel file `.env` o nelle Environment Variables di Vercel), vengono usate le password predefinite:
 
 - **Lista di Lei (Partner):** `amore2026`
 - **Cabina Admin:** `admin2026`
 
-Puoi personalizzarle copiando `.env.example` in `.env` prima del primo avvio, oppure modificarle in qualsiasi momento dalla scheda **Impostazioni** della Dashboard Admin.
+Puoi personalizzarle copiando `.env.example` in `.env` (o impostando `PARTNER_PASSWORD` e `ADMIN_PASSWORD` su Vercel), oppure modificarle in qualsiasi momento dalla scheda **Impostazioni** della Dashboard Admin.
+
+## Deploy su Vercel
+
+Il progetto è già configurato con [vercel.json](vercel.json) e [api/index.js](api/index.js) per funzionare su Vercel come Vite SPA + Express Serverless Function con database Postgres persistente.
+
+1. Importa la repository `and-mazzaro/pick_your_gift` su **Vercel** (*Framework Preset: Vite*).
+2. Nella scheda **Storage** del progetto su Vercel crea e collega un database **Neon (Postgres)** (oppure **Supabase**): Vercel aggiungerà automaticamente `DATABASE_URL` / `POSTGRES_URL` alle *Environment Variables*. Le tabelle vengono create automaticamente alla prima richiesta.
+3. In **Settings → Environment Variables** aggiungi:
+   - `PARTNER_PASSWORD` = la password per la tua ragazza
+   - `ADMIN_PASSWORD` = la tua password Admin
+4. Esegui il **Deploy** (o **Redeploy** dopo aver collegato Storage e variabili).
 
 ## Test automatici
 

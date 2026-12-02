@@ -46,32 +46,26 @@ function sanitizeOptionalDate(raw) {
   return parseISODateUTC(s) ? s : null;
 }
 
-const PARTNER_SELECT = `
-  SELECT id, title, category, description, link, price_hint, priority, desired_date, created_at, updated_at
-  FROM requests
-`;
+function isHttpsRequest(req) {
+  return req.secure || req.headers['x-forwarded-proto'] === 'https';
+}
 
-export function createApp({ db, verifyRolePassword, updateRolePassword, getNow = () => new Date() }) {
+export function createApp({ store, getNow = () => new Date() }) {
   const app = express();
+  app.set('trust proxy', 1);
   app.use(express.json({ limit: '1mb' }));
 
-  const insertSession = db.prepare(
-    'INSERT INTO sessions (token, role, created_at, expires_at) VALUES (?, ?, ?, ?)'
-  );
-  const findSession = db.prepare('SELECT token, role, expires_at FROM sessions WHERE token = ?');
-  const deleteSession = db.prepare('DELETE FROM sessions WHERE token = ?');
-
-  app.use((req, _res, next) => {
+  app.use(async (req, _res, next) => {
     const cookies = parseCookies(req.headers.cookie || '');
     const token = cookies[SESSION_COOKIE];
     req.auth = { authenticated: false, role: null, token: null };
     if (token) {
-      const row = findSession.get(token);
+      const row = await store.findSession(token);
       if (row) {
         if (new Date(row.expires_at).getTime() > Date.now()) {
           req.auth = { authenticated: true, role: row.role, token: row.token };
         } else {
-          deleteSession.run(token);
+          await store.deleteSession(token);
         }
       }
     }
@@ -95,15 +89,15 @@ export function createApp({ db, verifyRolePassword, updateRolePassword, getNow =
     next();
   }
 
-  function buildAdminSnapshot() {
+  async function buildAdminSnapshot() {
     const todayISO = getTodayISO(getNow());
-    const rawEvents = db.prepare('SELECT * FROM events ORDER BY base_date ASC').all();
+    const rawEvents = await store.listEvents();
     const computedEvents = rawEvents
       .map((ev) => computeEventOccurrence(ev, todayISO))
       .sort((a, b) => a.next_occurrence.localeCompare(b.next_occurrence));
 
     const eventsMap = new Map(computedEvents.map((ev) => [ev.id, ev]));
-    const rawRequests = db.prepare('SELECT * FROM requests ORDER BY created_at DESC').all();
+    const rawRequests = await store.listAllRequests();
     const enrichedRequests = rawRequests
       .map((r) => enrichRequestForAdmin(r, eventsMap, todayISO))
       .sort((a, b) => {
@@ -156,7 +150,7 @@ export function createApp({ db, verifyRolePassword, updateRolePassword, getNow =
     res.json({ authenticated: req.auth.authenticated, role: req.auth.role });
   });
 
-  app.post('/api/auth/login', (req, res) => {
+  app.post('/api/auth/login', async (req, res) => {
     const role = req.body?.role === 'admin' ? 'admin' : req.body?.role === 'partner' ? 'partner' : null;
     const password = String(req.body?.password || '');
 
@@ -164,64 +158,63 @@ export function createApp({ db, verifyRolePassword, updateRolePassword, getNow =
       return res.status(400).json({ error: 'Seleziona il profilo e inserisci la password.' });
     }
 
-    if (!verifyRolePassword(role, password)) {
+    if (!(await store.verifyRolePassword(role, password))) {
       return res.status(401).json({ error: 'Password non corretta.' });
     }
 
     const token = crypto.randomBytes(32).toString('hex');
     const now = new Date();
     const expires = new Date(now.getTime() + SESSION_TTL_MS);
-    insertSession.run(token, role, now.toISOString(), expires.toISOString());
+    await store.createSession(token, role, now.toISOString(), expires.toISOString());
 
+    const secureFlag = isHttpsRequest(req) ? '; Secure' : '';
     res.setHeader(
       'Set-Cookie',
-      `${SESSION_COOKIE}=${encodeURIComponent(token)}; Path=/; HttpOnly; SameSite=Lax; Max-Age=${Math.floor(SESSION_TTL_MS / 1000)}`
+      `${SESSION_COOKIE}=${encodeURIComponent(token)}; Path=/; HttpOnly; SameSite=Lax; Max-Age=${Math.floor(SESSION_TTL_MS / 1000)}${secureFlag}`
     );
     res.json({ authenticated: true, role });
   });
 
-  app.post('/api/auth/logout', (req, res) => {
+  app.post('/api/auth/logout', async (req, res) => {
     if (req.auth.token) {
-      deleteSession.run(req.auth.token);
+      await store.deleteSession(req.auth.token);
     }
-    res.setHeader('Set-Cookie', `${SESSION_COOKIE}=; Path=/; HttpOnly; SameSite=Lax; Max-Age=0`);
+    const secureFlag = isHttpsRequest(req) ? '; Secure' : '';
+    res.setHeader('Set-Cookie', `${SESSION_COOKIE}=; Path=/; HttpOnly; SameSite=Lax; Max-Age=0${secureFlag}`);
     res.json({ ok: true });
   });
 
   // Partner endpoints (STRICTLY NO SPOILERS: only partner fields exposed)
-  app.get('/api/partner/requests', requireAuth, (_req, res) => {
-    const rows = db.prepare(`${PARTNER_SELECT} ORDER BY created_at DESC`).all();
+  app.get('/api/partner/requests', requireAuth, async (_req, res) => {
+    const rows = await store.listPartnerRequests();
     res.json({ requests: rows });
   });
 
-  app.post('/api/partner/requests', requireAuth, (req, res) => {
+  app.post('/api/partner/requests', requireAuth, async (req, res) => {
     const title = String(req.body?.title || '').trim();
     if (!title) {
       return res.status(400).json({ error: 'Inserisci almeno il titolo del desiderio o regalo.' });
     }
 
-    const category = String(req.body?.category || 'Regalo').trim() || 'Regalo';
-    const description = String(req.body?.description || '').trim();
-    const link = sanitizeLink(req.body?.link);
-    const priceHint = String(req.body?.price_hint || '').trim();
-    const priority = VALID_PRIORITIES.has(req.body?.priority) ? req.body.priority : 'media';
-    const desiredDate = sanitizeOptionalDate(req.body?.desired_date);
     const nowISO = new Date().toISOString();
+    const created = await store.createPartnerRequest({
+      title,
+      category: String(req.body?.category || 'Regalo').trim() || 'Regalo',
+      description: String(req.body?.description || '').trim(),
+      link: sanitizeLink(req.body?.link),
+      price_hint: String(req.body?.price_hint || '').trim(),
+      priority: VALID_PRIORITIES.has(req.body?.priority) ? req.body.priority : 'media',
+      desired_date: sanitizeOptionalDate(req.body?.desired_date),
+      created_at: nowISO,
+      updated_at: nowISO
+    });
 
-    const info = db
-      .prepare(
-        `INSERT INTO requests (title, category, description, link, price_hint, priority, desired_date, created_at, updated_at)
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`
-      )
-      .run(title, category, description, link, priceHint, priority, desiredDate, nowISO, nowISO);
-
-    const created = db.prepare(`${PARTNER_SELECT} WHERE id = ?`).get(info.lastInsertRowid);
     res.status(201).json({ request: created });
   });
 
-  app.patch('/api/partner/requests/:id', requireAuth, (req, res) => {
+  app.patch('/api/partner/requests/:id', requireAuth, async (req, res) => {
     const id = Number(req.params.id);
-    const existing = db.prepare(`${PARTNER_SELECT} WHERE id = ?`).get(id);
+    const existing = await store.getPartnerRequestById(id);
     if (!existing) {
       return res.status(404).json({ error: 'Richiesta non trovata.' });
     }
@@ -230,91 +223,80 @@ export function createApp({ db, verifyRolePassword, updateRolePassword, getNow =
     if (!title) {
       return res.status(400).json({ error: 'Il titolo non può essere vuoto.' });
     }
-    const category = req.body?.category !== undefined ? String(req.body.category).trim() || 'Regalo' : existing.category;
-    const description = req.body?.description !== undefined ? String(req.body.description).trim() : existing.description;
-    const link = req.body?.link !== undefined ? sanitizeLink(req.body.link) : existing.link;
-    const priceHint = req.body?.price_hint !== undefined ? String(req.body.price_hint).trim() : existing.price_hint;
-    const priority = req.body?.priority !== undefined && VALID_PRIORITIES.has(req.body.priority) ? req.body.priority : existing.priority;
-    const desiredDate = req.body?.desired_date !== undefined ? sanitizeOptionalDate(req.body.desired_date) : existing.desired_date;
-    const nowISO = new Date().toISOString();
 
-    db.prepare(
-      `UPDATE requests
-       SET title = ?, category = ?, description = ?, link = ?, price_hint = ?, priority = ?, desired_date = ?, updated_at = ?
-       WHERE id = ?`
-    ).run(title, category, description, link, priceHint, priority, desiredDate, nowISO, id);
+    const updated = await store.updatePartnerRequest(id, {
+      title,
+      category: req.body?.category !== undefined ? String(req.body.category).trim() || 'Regalo' : existing.category,
+      description: req.body?.description !== undefined ? String(req.body.description).trim() : existing.description,
+      link: req.body?.link !== undefined ? sanitizeLink(req.body.link) : existing.link,
+      price_hint: req.body?.price_hint !== undefined ? String(req.body.price_hint).trim() : existing.price_hint,
+      priority: req.body?.priority !== undefined && VALID_PRIORITIES.has(req.body.priority) ? req.body.priority : existing.priority,
+      desired_date: req.body?.desired_date !== undefined ? sanitizeOptionalDate(req.body.desired_date) : existing.desired_date,
+      updated_at: new Date().toISOString()
+    });
 
-    const updated = db.prepare(`${PARTNER_SELECT} WHERE id = ?`).get(id);
     res.json({ request: updated });
   });
 
-  app.delete('/api/partner/requests/:id', requireAuth, (req, res) => {
+  app.delete('/api/partner/requests/:id', requireAuth, async (req, res) => {
     const id = Number(req.params.id);
-    const info = db.prepare('DELETE FROM requests WHERE id = ?').run(id);
-    if (info.changes === 0) {
+    const ok = await store.deleteRequest(id);
+    if (!ok) {
       return res.status(404).json({ error: 'Richiesta non trovata.' });
     }
     res.json({ ok: true });
   });
 
   // Admin endpoints
-  app.get('/api/admin/overview', requireAdmin, (_req, res) => {
-    res.json(buildAdminSnapshot());
+  app.get('/api/admin/overview', requireAdmin, async (_req, res) => {
+    res.json(await buildAdminSnapshot());
   });
 
-  app.post('/api/admin/requests', requireAdmin, (req, res) => {
+  app.post('/api/admin/requests', requireAdmin, async (req, res) => {
     const title = String(req.body?.title || '').trim();
     if (!title) {
       return res.status(400).json({ error: 'Inserisci il titolo della richiesta.' });
     }
 
-    const category = String(req.body?.category || 'Regalo').trim() || 'Regalo';
-    const description = String(req.body?.description || '').trim();
-    const link = sanitizeLink(req.body?.link);
-    const priceHint = String(req.body?.price_hint || '').trim();
-    const priority = VALID_PRIORITIES.has(req.body?.priority) ? req.body.priority : 'media';
-    const desiredDate = sanitizeOptionalDate(req.body?.desired_date);
     const adminStatus = VALID_STATUSES.has(req.body?.admin_status) ? req.body.admin_status : 'da_valutare';
     const eventId = req.body?.event_id ? Number(req.body.event_id) : null;
-    const customBuyBy = sanitizeOptionalDate(req.body?.custom_buy_by);
-    const budgetActual = req.body?.budget_actual !== '' && req.body?.budget_actual !== null && req.body?.budget_actual !== undefined
-      ? Number(req.body.budget_actual)
-      : null;
-    const adminNotes = String(req.body?.admin_notes || '').trim();
+    if (eventId !== null && !(await store.getEventById(eventId))) {
+      return res.status(400).json({ error: 'Evento selezionato non valido.' });
+    }
+
+    const budgetActual =
+      req.body?.budget_actual !== '' && req.body?.budget_actual !== null && req.body?.budget_actual !== undefined
+        ? Number(req.body.budget_actual)
+        : null;
     const nowISO = new Date().toISOString();
+    const purchasedAt = adminStatus === 'acquistato' || adminStatus === 'consegnato' ? nowISO : null;
 
-    const info = db
-      .prepare(
-        `INSERT INTO requests (
-          title, category, description, link, price_hint, priority, desired_date,
-          admin_status, event_id, custom_buy_by, budget_actual, admin_notes, created_at, updated_at
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
-      )
-      .run(
-        title,
-        category,
-        description,
-        link,
-        priceHint,
-        priority,
-        desiredDate,
-        adminStatus,
-        eventId,
-        customBuyBy,
-        Number.isFinite(budgetActual) ? budgetActual : null,
-        adminNotes,
-        nowISO,
-        nowISO
-      );
+    const newId = await store.createAdminRequest({
+      title,
+      category: String(req.body?.category || 'Regalo').trim() || 'Regalo',
+      description: String(req.body?.description || '').trim(),
+      link: sanitizeLink(req.body?.link),
+      price_hint: String(req.body?.price_hint || '').trim(),
+      priority: VALID_PRIORITIES.has(req.body?.priority) ? req.body.priority : 'media',
+      desired_date: sanitizeOptionalDate(req.body?.desired_date),
+      admin_status: adminStatus,
+      event_id: eventId,
+      custom_buy_by: sanitizeOptionalDate(req.body?.custom_buy_by),
+      budget_actual: Number.isFinite(budgetActual) ? budgetActual : null,
+      admin_notes: String(req.body?.admin_notes || '').trim(),
+      purchased_at: purchasedAt,
+      created_at: nowISO,
+      updated_at: nowISO
+    });
 
-    const snapshot = buildAdminSnapshot();
-    const created = snapshot.requests.find((r) => r.id === Number(info.lastInsertRowid));
+    const snapshot = await buildAdminSnapshot();
+    const created = snapshot.requests.find((r) => r.id === newId);
     res.status(201).json({ request: created });
   });
 
-  app.patch('/api/admin/requests/:id', requireAdmin, (req, res) => {
+  app.patch('/api/admin/requests/:id', requireAdmin, async (req, res) => {
     const id = Number(req.params.id);
-    const existing = db.prepare('SELECT * FROM requests WHERE id = ?').get(id);
+    const existing = await store.getAdminRequestById(id);
     if (!existing) {
       return res.status(404).json({ error: 'Richiesta non trovata.' });
     }
@@ -324,26 +306,18 @@ export function createApp({ db, verifyRolePassword, updateRolePassword, getNow =
       return res.status(400).json({ error: 'Il titolo non può essere vuoto.' });
     }
 
-    const category = req.body?.category !== undefined ? String(req.body.category).trim() || 'Regalo' : existing.category;
-    const description = req.body?.description !== undefined ? String(req.body.description).trim() : existing.description;
-    const link = req.body?.link !== undefined ? sanitizeLink(req.body.link) : existing.link;
-    const priceHint = req.body?.price_hint !== undefined ? String(req.body.price_hint).trim() : existing.price_hint;
-    const priority = req.body?.priority !== undefined && VALID_PRIORITIES.has(req.body.priority) ? req.body.priority : existing.priority;
-    const desiredDate = req.body?.desired_date !== undefined ? sanitizeOptionalDate(req.body.desired_date) : existing.desired_date;
-    const adminStatus = req.body?.admin_status !== undefined && VALID_STATUSES.has(req.body.admin_status)
-      ? req.body.admin_status
-      : existing.admin_status;
+    const adminStatus =
+      req.body?.admin_status !== undefined && VALID_STATUSES.has(req.body.admin_status)
+        ? req.body.admin_status
+        : existing.admin_status;
 
     let eventId = existing.event_id;
     if (req.body?.event_id !== undefined) {
       eventId = req.body.event_id === null || req.body.event_id === '' ? null : Number(req.body.event_id);
-      if (eventId !== null) {
-        const ev = db.prepare('SELECT id FROM events WHERE id = ?').get(eventId);
-        if (!ev) return res.status(400).json({ error: 'Evento selezionato non valido.' });
+      if (eventId !== null && !(await store.getEventById(eventId))) {
+        return res.status(400).json({ error: 'Evento selezionato non valido.' });
       }
     }
-
-    const customBuyBy = req.body?.custom_buy_by !== undefined ? sanitizeOptionalDate(req.body.custom_buy_by) : existing.custom_buy_by;
 
     let budgetActual = existing.budget_actual;
     if (req.body?.budget_actual !== undefined) {
@@ -355,7 +329,6 @@ export function createApp({ db, verifyRolePassword, updateRolePassword, getNow =
       }
     }
 
-    const adminNotes = req.body?.admin_notes !== undefined ? String(req.body.admin_notes).trim() : existing.admin_notes;
     const nowISO = new Date().toISOString();
     const purchasedAt =
       (adminStatus === 'acquistato' || adminStatus === 'consegnato') && !existing.purchased_at
@@ -364,50 +337,44 @@ export function createApp({ db, verifyRolePassword, updateRolePassword, getNow =
           ? null
           : existing.purchased_at;
 
-    db.prepare(
-      `UPDATE requests
-       SET title = ?, category = ?, description = ?, link = ?, price_hint = ?, priority = ?, desired_date = ?,
-           admin_status = ?, event_id = ?, custom_buy_by = ?, budget_actual = ?, admin_notes = ?, purchased_at = ?, updated_at = ?
-       WHERE id = ?`
-    ).run(
+    await store.updateAdminRequest(id, {
       title,
-      category,
-      description,
-      link,
-      priceHint,
-      priority,
-      desiredDate,
-      adminStatus,
-      eventId,
-      customBuyBy,
-      budgetActual,
-      adminNotes,
-      purchasedAt,
-      nowISO,
-      id
-    );
+      category: req.body?.category !== undefined ? String(req.body.category).trim() || 'Regalo' : existing.category,
+      description: req.body?.description !== undefined ? String(req.body.description).trim() : existing.description,
+      link: req.body?.link !== undefined ? sanitizeLink(req.body.link) : existing.link,
+      price_hint: req.body?.price_hint !== undefined ? String(req.body.price_hint).trim() : existing.price_hint,
+      priority: req.body?.priority !== undefined && VALID_PRIORITIES.has(req.body.priority) ? req.body.priority : existing.priority,
+      desired_date: req.body?.desired_date !== undefined ? sanitizeOptionalDate(req.body.desired_date) : existing.desired_date,
+      admin_status: adminStatus,
+      event_id: eventId,
+      custom_buy_by: req.body?.custom_buy_by !== undefined ? sanitizeOptionalDate(req.body.custom_buy_by) : existing.custom_buy_by,
+      budget_actual: budgetActual,
+      admin_notes: req.body?.admin_notes !== undefined ? String(req.body.admin_notes).trim() : existing.admin_notes,
+      purchased_at: purchasedAt,
+      updated_at: nowISO
+    });
 
-    const snapshot = buildAdminSnapshot();
+    const snapshot = await buildAdminSnapshot();
     const updated = snapshot.requests.find((r) => r.id === id);
     res.json({ request: updated });
   });
 
-  app.delete('/api/admin/requests/:id', requireAdmin, (req, res) => {
+  app.delete('/api/admin/requests/:id', requireAdmin, async (req, res) => {
     const id = Number(req.params.id);
-    const info = db.prepare('DELETE FROM requests WHERE id = ?').run(id);
-    if (info.changes === 0) {
+    const ok = await store.deleteRequest(id);
+    if (!ok) {
       return res.status(404).json({ error: 'Richiesta non trovata.' });
     }
     res.json({ ok: true });
   });
 
   // Events CRUD
-  app.get('/api/admin/events', requireAdmin, (_req, res) => {
-    const snapshot = buildAdminSnapshot();
+  app.get('/api/admin/events', requireAdmin, async (_req, res) => {
+    const snapshot = await buildAdminSnapshot();
     res.json({ events: snapshot.events });
   });
 
-  app.post('/api/admin/events', requireAdmin, (req, res) => {
+  app.post('/api/admin/events', requireAdmin, async (req, res) => {
     const title = String(req.body?.title || '').trim();
     const type = VALID_EVENT_TYPES.has(req.body?.type) ? req.body.type : 'special';
     const baseDate = sanitizeOptionalDate(req.body?.base_date);
@@ -421,22 +388,24 @@ export function createApp({ db, verifyRolePassword, updateRolePassword, getNow =
       return res.status(400).json({ error: 'Inserisci nome evento e una data valida.' });
     }
 
-    const nowISO = new Date().toISOString();
-    const info = db
-      .prepare(
-        `INSERT INTO events (title, type, base_date, recurrence, lead_days, notes, created_at)
-         VALUES (?, ?, ?, ?, ?, ?, ?)`
-      )
-      .run(title, type, baseDate, recurrence, leadDays, notes, nowISO);
+    const newId = await store.createEvent({
+      title,
+      type,
+      base_date: baseDate,
+      recurrence,
+      lead_days: leadDays,
+      notes,
+      created_at: new Date().toISOString()
+    });
 
-    const snapshot = buildAdminSnapshot();
-    const created = snapshot.events.find((e) => e.id === Number(info.lastInsertRowid));
+    const snapshot = await buildAdminSnapshot();
+    const created = snapshot.events.find((e) => e.id === newId);
     res.status(201).json({ event: created });
   });
 
-  app.patch('/api/admin/events/:id', requireAdmin, (req, res) => {
+  app.patch('/api/admin/events/:id', requireAdmin, async (req, res) => {
     const id = Number(req.params.id);
-    const existing = db.prepare('SELECT * FROM events WHERE id = ?').get(id);
+    const existing = await store.getEventById(id);
     if (!existing) {
       return res.status(404).json({ error: 'Evento non trovato.' });
     }
@@ -444,40 +413,45 @@ export function createApp({ db, verifyRolePassword, updateRolePassword, getNow =
     const title = req.body?.title !== undefined ? String(req.body.title).trim() : existing.title;
     const type = req.body?.type !== undefined && VALID_EVENT_TYPES.has(req.body.type) ? req.body.type : existing.type;
     const baseDate = req.body?.base_date !== undefined ? sanitizeOptionalDate(req.body.base_date) : existing.base_date;
-    const recurrence = req.body?.recurrence !== undefined && VALID_RECURRENCES.has(req.body.recurrence)
-      ? req.body.recurrence
-      : existing.recurrence;
-    const leadDays = req.body?.lead_days !== undefined
-      ? Math.max(0, Math.min(180, Number(req.body.lead_days) || 0))
-      : existing.lead_days;
+    const recurrence =
+      req.body?.recurrence !== undefined && VALID_RECURRENCES.has(req.body.recurrence)
+        ? req.body.recurrence
+        : existing.recurrence;
+    const leadDays =
+      req.body?.lead_days !== undefined ? Math.max(0, Math.min(180, Number(req.body.lead_days) || 0)) : existing.lead_days;
     const notes = req.body?.notes !== undefined ? String(req.body.notes).trim() : existing.notes;
 
     if (!title || !baseDate) {
       return res.status(400).json({ error: 'Titolo e data sono obbligatori.' });
     }
 
-    db.prepare(
-      `UPDATE events SET title = ?, type = ?, base_date = ?, recurrence = ?, lead_days = ?, notes = ? WHERE id = ?`
-    ).run(title, type, baseDate, recurrence, leadDays, notes, id);
+    await store.updateEvent(id, {
+      title,
+      type,
+      base_date: baseDate,
+      recurrence,
+      lead_days: leadDays,
+      notes
+    });
 
-    const snapshot = buildAdminSnapshot();
+    const snapshot = await buildAdminSnapshot();
     const updated = snapshot.events.find((e) => e.id === id);
     res.json({ event: updated });
   });
 
-  app.delete('/api/admin/events/:id', requireAdmin, (req, res) => {
+  app.delete('/api/admin/events/:id', requireAdmin, async (req, res) => {
     const id = Number(req.params.id);
-    const info = db.prepare('DELETE FROM events WHERE id = ?').run(id);
-    if (info.changes === 0) {
+    const ok = await store.deleteEvent(id);
+    if (!ok) {
       return res.status(404).json({ error: 'Evento non trovato.' });
     }
     res.json({ ok: true });
   });
 
   // On-demand Report endpoint (generated ONLY when explicitly requested via click)
-  app.get('/api/admin/report', requireAdmin, (req, res) => {
+  app.get('/api/admin/report', requireAdmin, async (req, res) => {
     const format = String(req.query.format || 'html').toLowerCase();
-    const snapshot = buildAdminSnapshot();
+    const snapshot = await buildAdminSnapshot();
     const stamp = snapshot.todayISO;
 
     if (format === 'md' || format === 'markdown') {
@@ -511,41 +485,143 @@ export function createApp({ db, verifyRolePassword, updateRolePassword, getNow =
   });
 
   // Optional 1-click demo seeder (only works when explicitly triggered by Admin)
-  app.post('/api/admin/seed-demo', requireAdmin, (_req, res) => {
-    const existingCount = db.prepare('SELECT COUNT(*) AS c FROM requests').get().c;
-    const existingEvCount = db.prepare('SELECT COUNT(*) AS c FROM events').get().c;
-    if (existingCount > 0 || existingEvCount > 0) {
+  app.post('/api/admin/seed-demo', requireAdmin, async (_req, res) => {
+    const { requestsCount, eventsCount } = await store.countData();
+    if (requestsCount > 0 || eventsCount > 0) {
       return res.status(400).json({ error: 'Sono già presenti dati nel database.' });
     }
 
     const nowISO = new Date().toISOString();
-    const ev1 = db
-      .prepare('INSERT INTO events (title, type, base_date, recurrence, lead_days, notes, created_at) VALUES (?, ?, ?, ?, ?, ?, ?)')
-      .run('Mesiversario', 'mesiversario', '2025-06-14', 'monthly', 10, 'Ricorrenza mensile del 14.', nowISO).lastInsertRowid;
-    const ev2 = db
-      .prepare('INSERT INTO events (title, type, base_date, recurrence, lead_days, notes, created_at) VALUES (?, ?, ?, ?, ?, ?, ?)')
-      .run('Natale insieme', 'special', '2026-12-25', 'none', 14, 'Cena a casa e scambio regali sotto l\'albero.', nowISO).lastInsertRowid;
-    const ev3 = db
-      .prepare('INSERT INTO events (title, type, base_date, recurrence, lead_days, notes, created_at) VALUES (?, ?, ?, ?, ?, ?, ?)')
-      .run('Nostro Anniversario', 'anniversary', '2025-01-18', 'yearly', 21, 'Secondo anniversario importante!', nowISO).lastInsertRowid;
+    const ev1 = await store.createEvent({
+      title: 'Mesiversario',
+      type: 'mesiversario',
+      base_date: '2025-06-14',
+      recurrence: 'monthly',
+      lead_days: 10,
+      notes: 'Ricorrenza mensile del 14.',
+      created_at: nowISO
+    });
+    const ev2 = await store.createEvent({
+      title: 'Natale insieme',
+      type: 'special',
+      base_date: '2026-12-25',
+      recurrence: 'none',
+      lead_days: 14,
+      notes: "Cena a casa e scambio regali sotto l'albero.",
+      created_at: nowISO
+    });
+    const ev3 = await store.createEvent({
+      title: 'Nostro Anniversario',
+      type: 'anniversary',
+      base_date: '2025-01-18',
+      recurrence: 'yearly',
+      lead_days: 21,
+      notes: 'Secondo anniversario importante!',
+      created_at: nowISO
+    });
 
-    const insertReq = db.prepare(
-      `INSERT INTO requests (title, category, description, link, price_hint, priority, desired_date, admin_status, event_id, budget_actual, admin_notes, created_at, updated_at)
-       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
-    );
+    const demoRequests = [
+      {
+        title: 'Borsa tracolla pelle cuoio',
+        category: 'Moda & Beauty',
+        description: 'Quella compatta color cognac con tracolla regolabile.',
+        link: 'https://example.com/borsa',
+        price_hint: '€ 120 - 160',
+        priority: 'alta',
+        desired_date: null,
+        admin_status: 'da_valutare',
+        event_id: ev1,
+        custom_buy_by: null,
+        budget_actual: 145,
+        admin_notes: 'Controllare negozio in centro o spedizione express.',
+        purchased_at: null
+      },
+      {
+        title: 'Set pennelli acquerello professionali',
+        category: 'Tech & Hobby',
+        description: 'Punta fine n. 2, 4, 8 in custodia arrotolabile.',
+        link: '',
+        price_hint: '€ 50 - 65',
+        priority: 'media',
+        desired_date: null,
+        admin_status: 'pianificato',
+        event_id: ev1,
+        custom_buy_by: null,
+        budget_actual: 58,
+        admin_notes: 'Disponibile su negozio belle arti.',
+        purchased_at: null
+      },
+      {
+        title: 'Vinile edizione limitata',
+        category: 'Tech & Hobby',
+        description: 'Album acustico stampato su vinile trasparente.',
+        link: 'https://example.com/vinile',
+        price_hint: '€ 40',
+        priority: 'alta',
+        desired_date: null,
+        admin_status: 'pianificato',
+        event_id: ev2,
+        custom_buy_by: null,
+        budget_actual: 42,
+        admin_notes: 'Ordinare entro questa settimana.',
+        purchased_at: null
+      },
+      {
+        title: 'Profumo fico e cedro 50ml',
+        category: 'Moda & Beauty',
+        description: 'Lo avevo provato in profumeria e mi era piaciuto tantissimo.',
+        link: '',
+        price_hint: '€ 90 - 100',
+        priority: 'alta',
+        desired_date: null,
+        admin_status: 'acquistato',
+        event_id: ev2,
+        custom_buy_by: null,
+        budget_actual: 95,
+        admin_notes: "Già preso e nascosto nell'armadio.",
+        purchased_at: nowISO
+      },
+      {
+        title: 'Weekend terme in Toscana',
+        category: 'Esperienza',
+        description: 'Due giorni di relax con spa e colazione.',
+        link: '',
+        price_hint: '€ 250 - 300',
+        priority: 'sogno',
+        desired_date: null,
+        admin_status: 'da_valutare',
+        event_id: ev3,
+        custom_buy_by: null,
+        budget_actual: 280,
+        admin_notes: 'Verificare disponibilità camere per metà gennaio.',
+        purchased_at: null
+      },
+      {
+        title: 'Lampada lettura ricaricabile',
+        category: 'Casa & Noi',
+        description: 'Luce calda da comodino per leggere la sera.',
+        link: '',
+        price_hint: '€ 35',
+        priority: 'bassa',
+        desired_date: null,
+        admin_status: 'da_valutare',
+        event_id: null,
+        custom_buy_by: null,
+        budget_actual: null,
+        admin_notes: '',
+        purchased_at: null
+      }
+    ];
 
-    insertReq.run('Borsa tracolla pelle cuoio', 'Moda & Beauty', 'Quella compatta color cognac con tracolla regolabile.', 'https://example.com/borsa', '€ 120 - 160', 'alta', null, 'da_valutare', ev1, 145, 'Controllare negozio in centro o spedizione express.', nowISO, nowISO);
-    insertReq.run('Set pennelli acquerello professionali', 'Tech & Hobby', 'Punta fine n. 2, 4, 8 in custodia arrotolabile.', '', '€ 50 - 65', 'media', null, 'pianificato', ev1, 58, 'Disponibile su negozio belle arti.', nowISO, nowISO);
-    insertReq.run('Vinile edizione limitata', 'Tech & Hobby', 'Album acustico stampato su vinile trasparente.', 'https://example.com/vinile', '€ 40', 'alta', null, 'pianificato', ev2, 42, 'Ordinare entro questa settimana.', nowISO, nowISO);
-    insertReq.run('Profumo fico e cedro 50ml', 'Moda & Beauty', 'Lo avevo provato in profumeria e mi era piaciuto tantissimo.', '', '€ 90 - 100', 'alta', null, 'acquistato', ev2, 95, 'Già preso e nascosto nell\'armadio.', nowISO, nowISO);
-    insertReq.run('Weekend terme in Toscana', 'Esperienza', 'Due giorni di relax con spa e colazione.', '', '€ 250 - 300', 'sogno', null, 'da_valutare', ev3, 280, 'Verificare disponibilità camere per metà gennaio.', nowISO, nowISO);
-    insertReq.run('Lampada lettura ricaricabile', 'Casa & Noi', 'Luce calda da comodino per leggere la sera.', '', '€ 35', 'bassa', null, 'da_valutare', null, null, '', nowISO, nowISO);
+    for (const item of demoRequests) {
+      await store.createAdminRequest({ ...item, created_at: nowISO, updated_at: nowISO });
+    }
 
-    res.json(buildAdminSnapshot());
+    res.json(await buildAdminSnapshot());
   });
 
   // Update passwords from Admin settings
-  app.post('/api/admin/settings/passwords', requireAdmin, (req, res) => {
+  app.post('/api/admin/settings/passwords', requireAdmin, async (req, res) => {
     const currentAdminPassword = String(req.body?.currentAdminPassword || '');
     const targetRole = req.body?.targetRole === 'admin' ? 'admin' : req.body?.targetRole === 'partner' ? 'partner' : null;
     const newPassword = String(req.body?.newPassword || '').trim();
@@ -554,12 +630,17 @@ export function createApp({ db, verifyRolePassword, updateRolePassword, getNow =
       return res.status(400).json({ error: 'Inserisci la password attuale Admin e una nuova password (min. 4 caratteri).' });
     }
 
-    if (!verifyRolePassword('admin', currentAdminPassword)) {
+    if (!(await store.verifyRolePassword('admin', currentAdminPassword))) {
       return res.status(401).json({ error: 'Password attuale Admin non valida.' });
     }
 
-    updateRolePassword(targetRole, newPassword);
+    await store.updateRolePassword(targetRole, newPassword);
     res.json({ ok: true });
+  });
+
+  app.use((err, _req, res, _next) => {
+    console.error(err);
+    res.status(500).json({ error: 'Errore interno del server.' });
   });
 
   return app;

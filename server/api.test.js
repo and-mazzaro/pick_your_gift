@@ -1,20 +1,18 @@
 import { describe, it, beforeEach, afterEach } from 'node:test';
 import assert from 'node:assert/strict';
-import { initDatabase } from './db.js';
+import { initStore } from './store.js';
 import { createApp } from './app.js';
 
 async function startTestServer() {
-  const { db, verifyRolePassword, updateRolePassword } = initDatabase(':memory:');
+  const store = await initStore({ dbPath: ':memory:', databaseUrl: '' });
   const app = createApp({
-    db,
-    verifyRolePassword,
-    updateRolePassword,
+    store,
     getNow: () => new Date('2026-12-01T10:00:00Z')
   });
   return new Promise((resolve) => {
     const server = app.listen(0, '127.0.0.1', () => {
       const { port } = server.address();
-      resolve({ server, baseUrl: `http://127.0.0.1:${port}`, db });
+      resolve({ server, baseUrl: `http://127.0.0.1:${port}`, store });
     });
   });
 }
@@ -36,9 +34,9 @@ describe('RottaNoi API privacy & workflows', () => {
     ctx = await startTestServer();
   });
 
-  afterEach(() => {
+  afterEach(async () => {
     ctx.server.close();
-    ctx.db.close();
+    await ctx.store.close();
   });
 
   it('rejects unauthenticated requests and prevents partner from accessing admin routes', async () => {
