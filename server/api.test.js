@@ -1,6 +1,6 @@
 import { describe, it, beforeEach, afterEach } from 'node:test';
 import assert from 'node:assert/strict';
-import { initStore } from './store.js';
+import { initStore, resolvePostgresUrl } from './store.js';
 import { createApp } from './app.js';
 
 async function startTestServer() {
@@ -139,5 +139,19 @@ describe('RottaNoi API privacy & workflows', () => {
     });
     assert.equal(csvRep.status, 200);
     assert.match(await csvRep.text(), /Borsa tracolla pelle cuoio/);
+  });
+
+  it('resolves standard and prefixed Postgres environment variables for Vercel Storage', () => {
+    const standard = resolvePostgresUrl({ DATABASE_URL: 'postgresql://user:pass@host/db' });
+    assert.equal(standard.sourceKey, 'DATABASE_URL');
+
+    const prefixed = resolvePostgresUrl({ STORAGE_POSTGRES_URL: 'postgres://user:pass@host/db?sslmode=require' });
+    assert.equal(prefixed.sourceKey, 'STORAGE_POSTGRES_URL');
+
+    const neon = resolvePostgresUrl({ NEON_DATABASE_URL: 'postgresql://user:pass@ep.neon.tech/neondb' });
+    assert.equal(neon.sourceKey, 'NEON_DATABASE_URL');
+
+    const empty = resolvePostgresUrl({ SOME_OTHER_VAR: 'hello' });
+    assert.equal(empty.url, '');
   });
 });
